@@ -144,7 +144,7 @@ class SubmissionControllerTester extends BaseUnitTest {
      * @param double $max_size
      * @return \PHPUnit\Framework\MockObject\MockObject
      */
-    private function createMockGradeable($num_parts = 1, $max_size = 1000000., $has_autograding_config = true, $student_view = true, bool $has_unseen_gradeable_notification = false) {
+    private function createMockGradeable($num_parts = 1, $max_size = 1000000., $has_autograding_config = true, $student_view = true, bool $has_unseen_gradeable_notification = false, bool $bulk_upload = false) {
         $submission_open_date = new \DateTime("now", $this->core->getConfig()->getTimezone());
         if ($student_view) {
             $submission_open_date->sub(new \DateInterval('PT1H'));
@@ -171,7 +171,7 @@ class SubmissionControllerTester extends BaseUnitTest {
             'team_size_max' => 1,
             'ta_grading' => true,
             'student_view' => $student_view,
-            'student_view_after_grades' => false,
+            'student_view_after_grades' => $bulk_upload,
             'student_download' => true,
             'student_submit' => true,
             'has_due_date' => true,
@@ -452,6 +452,85 @@ class SubmissionControllerTester extends BaseUnitTest {
                 $this->assertMatchesRegularExpression('/[0-9]{4}\-[0-1][0-9]\-[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]/', $json['history'][0]['time']);
             }
         }
+    }
+
+    /**
+     * Uses a bulk upload (scanned exam) gradeable for the rest of the test.
+     */
+    private function useBulkUploadGradeable(): void {
+        $gradeable = $this->createMockGradeable(1, 1000000., true, true, false, true);
+        $graded_gradeable = $this->createMockGradedGradeable($gradeable);
+        $database_queries = $this->createMock(DatabaseQueries::class);
+        $database_queries->method('getGradeableConfig')->willReturn($gradeable);
+        $database_queries->method('getGradedGradeable')->willReturn($graded_gradeable);
+        $this->core->setQueries($database_queries);
+        $this->assertTrue(FileUtils::createDir(FileUtils::joinPaths($this->config['tmp_path'], "daemon_job_queue")));
+    }
+
+    /**
+     * A new version of a bulk upload gradeable that contains upload.pdf (e.g. the scanned exam plus an
+     * extra typed file) should queue the job that creates the page images used by the image annotator.
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testUploadBulkUploadPdfQueuesPageImages() {
+        $this->getFunctionMock('app\controllers\student', 'is_uploaded_file')
+            ->expects($this->any())
+            ->willReturn(true);
+        $this->useBulkUploadGradeable();
+
+        $this->addUploadFile('upload.pdf', 'pdf');
+        $this->addUploadFile('typed_answers.txt', 'answers');
+
+        $controller = new SubmissionController($this->core);
+        $return = $controller->ajaxUploadSubmission('test');
+        $this->assertEquals('success', $return['status']);
+
+        $version_path = FileUtils::joinPaths($this->config['course_path'], "submissions", "test", "testUser", "1");
+        $job_file = FileUtils::joinPaths($this->config['tmp_path'], "daemon_job_queue", "generate_images_testUser_1.json");
+        $this->assertFileExists($job_file);
+        $job = FileUtils::readJsonFile($job_file);
+        $this->assertEquals('GeneratePdfImages', $job['job']);
+        $this->assertEquals(FileUtils::joinPaths($version_path, "upload.pdf"), $job['pdf_file_path']);
+        $this->assertEquals(str_replace("submissions", "submissions_processed", $version_path), $job['output_dir']);
+    }
+
+    /**
+     * Without upload.pdf in the new version, no page image job is queued for a bulk upload gradeable.
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testUploadBulkUploadWithoutPdfDoesNotQueuePageImages() {
+        $this->getFunctionMock('app\controllers\student', 'is_uploaded_file')
+            ->expects($this->any())
+            ->willReturn(true);
+        $this->useBulkUploadGradeable();
+
+        $this->addUploadFile('typed_answers.txt', 'answers');
+
+        $controller = new SubmissionController($this->core);
+        $return = $controller->ajaxUploadSubmission('test');
+        $this->assertEquals('success', $return['status']);
+        $this->assertFileDoesNotExist(FileUtils::joinPaths($this->config['tmp_path'], "daemon_job_queue", "generate_images_testUser_1.json"));
+    }
+
+    /**
+     * Uploading upload.pdf to a regular gradeable does not queue a page image job.
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testUploadPdfToRegularGradeableDoesNotQueuePageImages() {
+        $this->getFunctionMock('app\controllers\student', 'is_uploaded_file')
+            ->expects($this->any())
+            ->willReturn(true);
+        $this->assertTrue(FileUtils::createDir(FileUtils::joinPaths($this->config['tmp_path'], "daemon_job_queue")));
+
+        $this->addUploadFile('upload.pdf', 'pdf');
+
+        $controller = new SubmissionController($this->core);
+        $return = $controller->ajaxUploadSubmission('test');
+        $this->assertEquals('success', $return['status']);
+        $this->assertFileDoesNotExist(FileUtils::joinPaths($this->config['tmp_path'], "daemon_job_queue", "generate_images_testUser_1.json"));
     }
 
     /**

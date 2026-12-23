@@ -1165,9 +1165,26 @@ class SubmissionController extends AbstractController {
         else {
             $this->core->getQueries()->insertVersionDetails($gradeable->getId(), $user_id, null, $new_version, $current_time);
         }
+        //add new job to queue
+        if (!$this->queueGeneratePdfImagesJob($gradeable, FileUtils::joinPaths($version_path, $uploaded_file_base_name), $version_path, $who_id, $new_version)) {
+            $this->core->getOutput()->renderJsonFail("Failed to write GeneratePdfImages job");
+            flock($lock_fp, LOCK_UN);
+            fclose($lock_fp);
+            return $this->uploadResult("Failed to write GeneratePdfImages job", false);
+        }
+
+        flock($lock_fp, LOCK_UN);
+        fclose($lock_fp);
+        return $this->uploadResult("Successfully uploaded version {$new_version} for {$gradeable->getTitle()} for {$who_id}");
+    }
+
+    /**
+     * Queue a daemon job that splits a submitted PDF into one image per page (used by the image annotator).
+     */
+    private function queueGeneratePdfImagesJob(Gradeable $gradeable, string $pdf_file_path, string $version_path, string $who_id, int $version): bool {
         $generate_images_data = [
             "job" => "GeneratePdfImages",
-            "pdf_file_path" => FileUtils::joinPaths($version_path, $uploaded_file_base_name),
+            "pdf_file_path" => $pdf_file_path,
             "redactions" => array_map(
                 function (Redaction $redaction) {
                     return [
@@ -1181,19 +1198,9 @@ class SubmissionController extends AbstractController {
         ];
 
         $daemon_job_queue_path = FileUtils::joinPaths($this->core->getConfig()->getSubmittyPath(), "daemon_job_queue");
-        $generate_images_job  = FileUtils::joinPaths($daemon_job_queue_path, "generate_images_" . $who_id . "_" . $new_version . ".json");
+        $generate_images_job = FileUtils::joinPaths($daemon_job_queue_path, "generate_images_" . $who_id . "_" . $version . ".json");
 
-        //add new job to queue
-        if (!file_put_contents($generate_images_job, json_encode($generate_images_data, JSON_PRETTY_PRINT))) {
-            $this->core->getOutput()->renderJsonFail("Failed to write GeneratePdfImages job");
-            flock($lock_fp, LOCK_UN);
-            fclose($lock_fp);
-            return $this->uploadResult("Failed to write GeneratePdfImages job", false);
-        }
-
-        flock($lock_fp, LOCK_UN);
-        fclose($lock_fp);
-        return $this->uploadResult("Successfully uploaded version {$new_version} for {$gradeable->getTitle()} for {$who_id}");
+        return file_put_contents($generate_images_job, json_encode($generate_images_data, JSON_PRETTY_PRINT)) !== false;
     }
 
     /**
@@ -2170,6 +2177,16 @@ class SubmissionController extends AbstractController {
             }
         }
 
+
+        // Bulk upload gradeables are graded with the image annotator, which needs an image of each
+        // page of upload.pdf. Generate them for this version too, e.g. when an extra file is added
+        // to a student's scanned exam.
+        $bulk_pdf_path = FileUtils::joinPaths($version_path, "upload.pdf");
+        if ($gradeable->isBulkUpload() && $vcs_checkout === false && is_file($bulk_pdf_path)) {
+            if (!$this->queueGeneratePdfImagesJob($gradeable, $bulk_pdf_path, $version_path, $who_id, $new_version)) {
+                return $this->uploadResult("Failed to write GeneratePdfImages job", false);
+            }
+        }
 
         $queue_file_helper = [$this->core->getConfig()->getTerm(), $this->core->getConfig()->getCourse(),
             $gradeable->getId(), $who_id, $new_version];
